@@ -4,16 +4,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::JanitorConfig;
-use crate::scan::{BuildUnit, Index, is_valid_unit_dir, scan_units, try_lock_unit};
+use crate::scan::{BuildUnit, Index, UnitLocks, is_valid_unit_dir, scan_units, try_lock_unit};
 use crate::util::{
-    Error, Paths, dir_regular_file_size, format_bytes, free_disk_percent, now_unix,
-    path_to_slash_id, remove_empty_bucket_dir, safe_clean_unit_keep_skeleton,
-    safe_finish_remove_unit_skeleton, safe_remove_dir_all,
+    Error, Paths, check_safe_janitor_file_write, dir_regular_file_size, format_bytes,
+    free_disk_percent, now_unix, path_to_slash_id, remove_empty_bucket_dir,
+    safe_clean_unit_keep_skeleton, safe_finish_remove_unit_skeleton, safe_remove_dir_all,
 };
 
 struct CleanupState {
     units: Vec<BuildUnit>,
     removed: Vec<bool>,
+    failed: Vec<bool>,
     reported_busy: Vec<bool>,
     total_bytes: u64,
     freed_bytes: u64,
@@ -35,6 +36,7 @@ impl CleanupState {
         Self {
             units,
             removed: vec![false; n],
+            failed: vec![false; n],
             reported_busy: vec![false; n],
             total_bytes,
             freed_bytes: 0,
@@ -53,14 +55,75 @@ impl CleanupState {
     }
 
     fn is_available(&self, idx: usize) -> bool {
-        !self.removed[idx] && !self.units[idx].busy
+        !self.removed[idx] && !self.failed[idx] && !self.units[idx].busy
     }
 
     fn is_non_skeleton_available(&self, idx: usize) -> bool {
         self.is_available(idx) && !self.units[idx].is_skeleton
     }
 
+    fn record_partial_freed(
+        &mut self,
+        idx: usize,
+        was_skeleton: bool,
+        action: &str,
+        target_path: &Path,
+        freed: u64,
+    ) {
+        self.log_lines.push(format!(
+            "{}\t{action}\t{}\t{freed}\n",
+            self.now,
+            target_path.display()
+        ));
+        self.units[idx].bytes = self.units[idx].bytes.saturating_sub(freed);
+        if !was_skeleton {
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+        }
+        self.freed_bytes = self.freed_bytes.saturating_add(freed);
+        self.actions += 1;
+    }
+
     fn remove_unit(&mut self, paths: &Paths, idx: usize, reason: &str, full_delete: bool) -> bool {
+        self.remove_unit_with(
+            paths,
+            idx,
+            reason,
+            full_delete,
+            |builds_root, unit_path, full, locks, freed| {
+                // Phase 1: remove all build artifacts while keeping CACHEDIR.TAG and lock files intact.
+                safe_clean_unit_keep_skeleton(builds_root, unit_path, freed)?;
+                if full {
+                    // On Windows, mandatory locks prevent deleting the lock file while open,
+                    // so drop locks only after all non-lock files are gone. On Unix, hold
+                    // locks across the entire deletion.
+                    #[cfg(windows)]
+                    drop(locks);
+
+                    safe_finish_remove_unit_skeleton(builds_root, unit_path, freed)?;
+
+                    #[cfg(not(windows))]
+                    drop(locks);
+
+                    remove_empty_bucket_dir(builds_root, unit_path);
+                } else {
+                    drop(locks);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn remove_unit_with<F>(
+        &mut self,
+        paths: &Paths,
+        idx: usize,
+        reason: &str,
+        full_delete: bool,
+        cleaner: F,
+    ) -> bool
+    where
+        F: FnOnce(&Path, &Path, bool, UnitLocks, &mut u64) -> Result<(), Error>,
+    {
         if !self.is_available(idx) {
             return false;
         }
@@ -79,55 +142,50 @@ impl CleanupState {
             return false;
         };
 
-        if self.dry_run {
+        let removed_bytes = if self.dry_run {
             drop(locks);
             println!(
                 "would remove ({reason}): {unit_id} ({})",
                 format_bytes(bytes)
             );
+            bytes
         } else {
-            // Phase 1: remove all build artifacts while keeping CACHEDIR.TAG and lock files intact.
-            if let Err(err) = safe_clean_unit_keep_skeleton(&paths.builds_root, &unit_path) {
-                drop(locks);
+            let mut freed = 0u64;
+            if let Err(err) = cleaner(
+                &paths.builds_root,
+                &unit_path,
+                full_delete,
+                locks,
+                &mut freed,
+            ) {
                 println!("skip (error: {err}) {unit_id}");
+                self.failed[idx] = true;
+                if freed > 0 {
+                    self.record_partial_freed(
+                        idx,
+                        was_skeleton,
+                        &format!("remove:{reason}"),
+                        &unit_path,
+                        freed,
+                    );
+                }
                 return false;
             }
 
-            if full_delete {
-                // On Windows, mandatory locks prevent deleting the lock file while open,
-                // so drop locks only after all non-lock files are gone. On Unix, hold
-                // locks across the entire deletion.
-                #[cfg(windows)]
-                drop(locks);
-
-                if let Err(err) = safe_finish_remove_unit_skeleton(&paths.builds_root, &unit_path) {
-                    #[cfg(not(windows))]
-                    drop(locks);
-                    println!("skip (error: {err}) {unit_id}");
-                    return false;
-                }
-
-                #[cfg(not(windows))]
-                drop(locks);
-
-                remove_empty_bucket_dir(&paths.builds_root, &unit_path);
-            } else {
-                drop(locks);
-            }
-
-            println!("remove ({reason}): {unit_id} ({})", format_bytes(bytes));
+            println!("remove ({reason}): {unit_id} ({})", format_bytes(freed));
             self.log_lines.push(format!(
-                "{}\tremove:{reason}\t{}\t{bytes}\n",
+                "{}\tremove:{reason}\t{}\t{freed}\n",
                 self.now,
                 unit_path.display()
             ));
-        }
+            freed
+        };
 
         self.removed[idx] = true;
         if !was_skeleton {
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
         }
-        self.freed_bytes = self.freed_bytes.saturating_add(bytes);
+        self.freed_bytes = self.freed_bytes.saturating_add(removed_bytes);
         self.actions += 1;
         true
     }
@@ -157,36 +215,42 @@ impl CleanupState {
             if inc_dir.file_name() != Some(OsStr::new("incremental")) {
                 continue;
             }
-            let bytes = dir_regular_file_size(&inc_dir);
             let rel_display = inc_dir
                 .strip_prefix(&unit_path)
                 .map(|r| format!("{unit_id}/{}", path_to_slash_id(r)))
                 .unwrap_or_else(|_| inc_dir.to_string_lossy().into_owned());
 
-            if self.dry_run {
+            let removed_bytes = if self.dry_run {
+                let bytes = dir_regular_file_size(&inc_dir);
                 println!(
                     "would strip (incremental): {rel_display} ({})",
                     format_bytes(bytes)
                 );
+                bytes
             } else {
-                if let Err(err) = safe_remove_dir_all(&paths.builds_root, &inc_dir) {
+                let mut freed = 0u64;
+                if let Err(err) = safe_remove_dir_all(&paths.builds_root, &inc_dir, &mut freed) {
                     println!("skip (error: {err}) {rel_display}");
+                    if freed > 0 {
+                        self.record_partial_freed(idx, false, "strip:incremental", &inc_dir, freed);
+                    }
                     continue;
                 }
                 println!(
                     "strip (incremental): {rel_display} ({})",
-                    format_bytes(bytes)
+                    format_bytes(freed)
                 );
                 self.log_lines.push(format!(
-                    "{}\tstrip:incremental\t{}\t{bytes}\n",
+                    "{}\tstrip:incremental\t{}\t{freed}\n",
                     self.now,
                     inc_dir.display()
                 ));
-            }
+                freed
+            };
 
-            self.units[idx].bytes = self.units[idx].bytes.saturating_sub(bytes);
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            self.freed_bytes = self.freed_bytes.saturating_add(bytes);
+            self.units[idx].bytes = self.units[idx].bytes.saturating_sub(removed_bytes);
+            self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            self.freed_bytes = self.freed_bytes.saturating_add(removed_bytes);
             self.actions += 1;
         }
 
@@ -195,6 +259,9 @@ impl CleanupState {
 
     fn flush_log(&self, paths: &Paths) -> Result<(), Error> {
         if self.dry_run || self.log_lines.is_empty() {
+            return Ok(());
+        }
+        if !check_safe_janitor_file_write(&paths.log_path) {
             return Ok(());
         }
         if let Some(parent) = paths.log_path.parent() {
@@ -223,6 +290,44 @@ pub fn cmd_run(paths: &Paths, dry_run: bool) -> Result<(), Error> {
 
     // 2. List units. Fail only if scanning itself failed.
     let units = scan_units(&paths.builds_root, &index, &config, now)?;
+    let state = execute_cleanup_rules(paths, &config, units, dry_run, now, free_disk_percent);
+
+    // 9. Always flush the log; prune dead index entries if anything was removed.
+    if let Err(err) = state.flush_log(paths) {
+        eprintln!("cargo-janitor: warning: failed to write log: {err}");
+    }
+    if !dry_run && state.actions > 0 && index.prune() {
+        let _ = index.save(&paths.index_path);
+    }
+
+    if dry_run {
+        println!(
+            "dry-run: would perform {} action(s), {} would be freed",
+            state.actions,
+            format_bytes(state.freed_bytes)
+        );
+    } else {
+        println!(
+            "done: {} action(s), {} freed",
+            state.actions,
+            format_bytes(state.freed_bytes)
+        );
+    }
+
+    Ok(())
+}
+
+fn execute_cleanup_rules<F>(
+    paths: &Paths,
+    config: &JanitorConfig,
+    units: Vec<BuildUnit>,
+    dry_run: bool,
+    now: u64,
+    mut free_pct: F,
+) -> CleanupState
+where
+    F: FnMut(&Path) -> Option<f64>,
+{
     let mut state = CleanupState::new(units, dry_run, now);
 
     // 3. Report and skip every busy unit in every rule.
@@ -241,14 +346,20 @@ pub fn cmd_run(paths: &Paths, dry_run: bool) -> Result<(), Error> {
     }
 
     // 5. Idle: now - last_used > remove_idle -> remove unit.
-    //    For live-owned units, leave a skeleton (CACHEDIR.TAG + lock files) to avoid
-    //    unlinking an active lock inode; for unowned units, delete completely (tag/locks last).
+    //    Non-skeleton units always keep a skeleton (CACHEDIR.TAG + lock files) so a waiting
+    //    cargo process stays visible, regardless of whether the owner is known.
+    //    Unowned skeletons older than remove_idle are removed completely (with empty bucket dir).
     for i in 0..state.units.len() {
-        if state.is_non_skeleton_available(i)
+        if state.is_available(i)
             && now.saturating_sub(state.units[i].last_used_unix) > config.remove_idle_secs
         {
-            let full_delete = state.units[i].owner.is_none();
-            state.remove_unit(paths, i, "idle", full_delete);
+            if state.units[i].is_skeleton {
+                if state.units[i].owner.is_none() {
+                    state.remove_unit(paths, i, "idle", true);
+                }
+            } else {
+                state.remove_unit(paths, i, "idle", false);
+            }
         }
     }
 
@@ -281,14 +392,13 @@ pub fn cmd_run(paths: &Paths, dry_run: bool) -> Result<(), Error> {
             if state.total_bytes <= config.max_total_bytes {
                 break;
             }
-            let full_delete = state.units[idx].owner.is_none();
-            state.remove_unit(paths, idx, "budget", full_delete);
+            state.remove_unit(paths, idx, "budget", false);
         }
     }
 
     // 8. Disk pressure: if free % < min_free_percent, remove LRU non-skeleton units
     //    ignoring recent_protect.
-    if free_disk_percent(&paths.builds_root).is_some_and(|fp| fp < config.min_free_percent) {
+    if free_pct(&paths.builds_root).is_some_and(|fp| fp < config.min_free_percent) {
         let mut lru: Vec<usize> = (0..state.units.len())
             .filter(|&i| state.is_non_skeleton_available(i))
             .collect();
@@ -300,40 +410,17 @@ pub fn cmd_run(paths: &Paths, dry_run: bool) -> Result<(), Error> {
         });
 
         for idx in lru {
-            let Some(fp) = free_disk_percent(&paths.builds_root) else {
+            let Some(fp) = free_pct(&paths.builds_root) else {
                 break;
             };
             if fp >= config.min_free_percent {
                 break;
             }
-            let full_delete = state.units[idx].owner.is_none();
-            state.remove_unit(paths, idx, "pressure", full_delete);
+            state.remove_unit(paths, idx, "pressure", false);
         }
     }
 
-    // 9. Always flush the log; prune dead index entries if anything was removed.
-    if let Err(err) = state.flush_log(paths) {
-        eprintln!("cargo-janitor: warning: failed to write log: {err}");
-    }
-    if !dry_run && state.actions > 0 && index.prune() {
-        let _ = index.save(&paths.index_path);
-    }
-
-    if dry_run {
-        println!(
-            "dry-run: would perform {} action(s), {} would be freed",
-            state.actions,
-            format_bytes(state.freed_bytes)
-        );
-    } else {
-        println!(
-            "done: {} action(s), {} freed",
-            state.actions,
-            format_bytes(state.freed_bytes)
-        );
-    }
-
-    Ok(())
+    state
 }
 
 /// Find `<unit>/<profile>/incremental` and `<unit>/<triple>/<profile>/incremental`
@@ -542,6 +629,292 @@ mod tests {
 
         let found = find_incremental_dirs(&unit);
         assert_eq!(found, vec![inc1, inc2]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn create_test_unit(unit_dir: &Path, payload: &[u8]) {
+        fs::create_dir_all(unit_dir.join("debug").join("deps")).unwrap();
+        fs::write(
+            unit_dir.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        fs::write(unit_dir.join("debug").join(".cargo-build-lock"), "").unwrap();
+        fs::write(
+            unit_dir.join("debug").join("deps").join("blob.rlib"),
+            payload,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn non_orphan_unowned_removals_keep_skeleton() {
+        let base = env::temp_dir().join(format!(
+            "cj-ut-unowned-skel-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = make_paths(&base);
+        let now = 10_000_000u64;
+
+        let u_idle = paths.builds_root.join("a1").join("idle000000000001");
+        let u_budget = paths.builds_root.join("a2").join("budget0000000002");
+        let u_pressure = paths.builds_root.join("a3").join("pressure00000003");
+        create_test_unit(&u_idle, &[1u8; 200]);
+        create_test_unit(&u_budget, &[2u8; 200]);
+        create_test_unit(&u_pressure, &[3u8; 200]);
+
+        let units = vec![
+            BuildUnit {
+                id: "a1/idle000000000001".into(),
+                path: u_idle.clone(),
+                bytes: 243,
+                last_used_unix: now - 8 * 86_400,
+                busy: false,
+                is_skeleton: false,
+                owner: None,
+                state: UnitState::Idle,
+            },
+            BuildUnit {
+                id: "a2/budget0000000002".into(),
+                path: u_budget.clone(),
+                bytes: 243,
+                last_used_unix: now - 7200,
+                busy: false,
+                is_skeleton: false,
+                owner: None,
+                state: UnitState::Ok,
+            },
+            BuildUnit {
+                id: "a3/pressure00000003".into(),
+                path: u_pressure.clone(),
+                bytes: 243,
+                last_used_unix: now - 60,
+                busy: false,
+                is_skeleton: false,
+                owner: None,
+                state: UnitState::Ok,
+            },
+        ];
+
+        let mut cfg = JanitorConfig::defaults(None);
+        cfg.max_total_bytes = 300; // forces budget removal of u_budget (while u_pressure is recent-protected)
+        cfg.min_free_percent = 10.0; // forces pressure removal of u_pressure
+
+        let mut pressure_checks = 0usize;
+        let state = execute_cleanup_rules(&paths, &cfg, units, false, now, |_| {
+            pressure_checks += 1;
+            if pressure_checks <= 2 {
+                Some(1.0)
+            } else {
+                Some(20.0)
+            }
+        });
+
+        assert_eq!(state.actions, 3);
+        assert_eq!(state.freed_bytes, 600);
+        for (label, unit) in [
+            ("idle", &u_idle),
+            ("budget", &u_budget),
+            ("pressure", &u_pressure),
+        ] {
+            assert!(
+                unit.join("CACHEDIR.TAG").exists(),
+                "{label} must keep CACHEDIR.TAG"
+            );
+            assert!(
+                unit.join("debug").join(".cargo-build-lock").exists(),
+                "{label} must keep .cargo-build-lock"
+            );
+            assert!(
+                !unit.join("debug").join("deps").exists(),
+                "{label} must delete build artifacts"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unowned_idle_skeletons_removed_unless_busy_or_fresh_or_owned() {
+        use std::fs::File;
+
+        let base = env::temp_dir().join(format!(
+            "cj-ut-skel-gc-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = make_paths(&base);
+        let now = 10_000_000u64;
+
+        let ws = base.join("live_ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"live\"\n").unwrap();
+
+        let make_skel = |bucket: &str, name: &str| {
+            let p = paths.builds_root.join(bucket).join(name);
+            fs::create_dir_all(p.join("debug")).unwrap();
+            fs::write(
+                p.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )
+            .unwrap();
+            fs::write(p.join("debug").join(".cargo-build-lock"), "").unwrap();
+            p
+        };
+
+        let s_old_unowned = make_skel("s1", "oldunowned000001");
+        let s_old_busy = make_skel("s2", "oldbusy000000002");
+        let s_fresh_unowned = make_skel("s3", "freshunowned0003");
+        let s_old_owned = make_skel("s4", "oldowned00000004");
+
+        let lock_file = File::options()
+            .read(true)
+            .write(true)
+            .open(s_old_busy.join("debug").join(".cargo-build-lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let units = vec![
+            BuildUnit {
+                id: "s1/oldunowned000001".into(),
+                path: s_old_unowned.clone(),
+                bytes: 43,
+                last_used_unix: now - 8 * 86_400,
+                busy: false,
+                is_skeleton: true,
+                owner: None,
+                state: UnitState::Empty,
+            },
+            BuildUnit {
+                id: "s2/oldbusy000000002".into(),
+                path: s_old_busy.clone(),
+                bytes: 43,
+                last_used_unix: now - 8 * 86_400,
+                busy: true,
+                is_skeleton: true,
+                owner: None,
+                state: UnitState::Busy,
+            },
+            BuildUnit {
+                id: "s3/freshunowned0003".into(),
+                path: s_fresh_unowned.clone(),
+                bytes: 43,
+                last_used_unix: now - 60,
+                busy: false,
+                is_skeleton: true,
+                owner: None,
+                state: UnitState::Empty,
+            },
+            BuildUnit {
+                id: "s4/oldowned00000004".into(),
+                path: s_old_owned.clone(),
+                bytes: 43,
+                last_used_unix: now - 8 * 86_400,
+                busy: false,
+                is_skeleton: true,
+                owner: Some(ws),
+                state: UnitState::Empty,
+            },
+        ];
+
+        let cfg = JanitorConfig::defaults(None);
+        let state = execute_cleanup_rules(&paths, &cfg, units, false, now, |_| Some(50.0));
+
+        assert!(!s_old_unowned.exists(), "old unowned skeleton removed");
+        assert!(
+            !paths.builds_root.join("s1").exists(),
+            "empty bucket dir removed"
+        );
+        assert!(s_old_busy.exists(), "busy skeleton must stay");
+        assert!(s_fresh_unowned.exists(), "fresh skeleton must stay");
+        assert!(s_old_owned.exists(), "live-owned skeleton must stay");
+        assert_eq!(state.actions, 1);
+        assert_eq!(state.freed_bytes, 43);
+
+        drop(lock_file);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partial_removal_failure_logs_and_counts_freed_bytes() {
+        let base = env::temp_dir().join(format!(
+            "cj-ut-partial-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = make_paths(&base);
+        let unit = paths.builds_root.join("p1").join("partial000000001");
+        create_test_unit(&unit, &[7u8; 512]);
+        let extra = unit.join("debug").join("deps").join("other.rlib");
+        fs::write(&extra, [9u8; 1024]).unwrap();
+
+        let units = vec![BuildUnit {
+            id: "p1/partial000000001".into(),
+            path: unit.clone(),
+            bytes: 1579,
+            last_used_unix: 1,
+            busy: false,
+            is_skeleton: false,
+            owner: None,
+            state: UnitState::Idle,
+        }];
+
+        let mut state = CleanupState::new(units, false, 12345);
+        let ok = state.remove_unit_with(
+            &paths,
+            0,
+            "idle",
+            false,
+            |_root, _unit_path, _full, _locks, freed| {
+                fs::remove_file(&extra).unwrap();
+                *freed += 1024;
+                Err(Error::runtime("simulated mid-removal error"))
+            },
+        );
+
+        assert!(!ok, "failed removal must return false");
+        assert!(!state.removed[0]);
+        assert_eq!(state.freed_bytes, 1024);
+        assert_eq!(state.total_bytes, 1579 - 1024);
+        assert_eq!(state.units[0].bytes, 1579 - 1024);
+        assert_eq!(state.actions, 1);
+
+        state.flush_log(&paths).unwrap();
+        let log = fs::read_to_string(&paths.log_path).unwrap();
+        assert!(log.contains("remove:idle"), "log missing action: {log}");
+        assert!(
+            log.contains("1024"),
+            "log missing partial freed bytes: {log}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_janitor_dir_skips_log_write() {
+        let base = env::temp_dir().join(format!(
+            "cj-ut-symlog-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = make_paths(&base);
+        let target = base.join("outside_target");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&paths.cargo_home).unwrap();
+        let janitor_dir = paths.cargo_home.join("janitor");
+        std::os::unix::fs::symlink(&target, &janitor_dir).unwrap();
+
+        let mut state = CleanupState::new(Vec::new(), false, 12345);
+        state.log_lines.push("12345\tremove:idle\t/x\t100\n".into());
+        state.flush_log(&paths).unwrap();
+
+        assert!(
+            !target.join("janitor.log").exists(),
+            "must not write janitor.log through symlinked janitor dir"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

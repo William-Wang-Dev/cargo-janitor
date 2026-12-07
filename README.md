@@ -117,9 +117,12 @@ scan_depth = 5             # Maximum directory depth to search under each scan_r
 2. Skip any unit whose Cargo lock file is held (`busy`).
 3. **Orphans**: remove units (including empty skeletons) whose known workspace
    `Cargo.toml` no longer exists.
-4. **Idle removal**: clean units idle longer than `remove_idle` (live-owned units
-   keep a few-byte `CACHEDIR.TAG` + lock skeleton shown as `empty` in `status`
-   until orphaned).
+4. **Idle removal**: clean units idle longer than `remove_idle`. All non-orphan
+   whole-unit removals (idle, size budget, disk pressure) keep a `CACHEDIR.TAG`
+   + lock skeleton (shown as `empty` in `status`) so waiting `cargo` processes
+   stay visible; unowned skeletons whose newest file is older than
+   `remove_idle` (and not busy) are removed completely, while live-owned
+   skeletons stay until orphaned.
 5. **Stale incremental**: strip `<unit>/<profile>/incremental` and
    `<unit>/<triple>/<profile>/incremental` for units idle longer than
    `incremental_idle`.
@@ -152,9 +155,11 @@ scan_depth = 5             # Maximum directory depth to search under each scan_r
 ## Limitations (v0.1)
 
 - **Symlink TOCTOU**: although `cargo-janitor` re-checks `symlink_metadata`
-  immediately before every `read_dir` and never follows symlinks, Rust's standard
-  library does not expose `openat`/`unlinkat` with `O_NOFOLLOW`, so a narrow
-  TOCTOU race remains if a local attacker can concurrently swap directories under
+  immediately before every `read_dir` and never follows symlinks (and warns and
+  skips scanning builds or writing `index.tsv`, `index.stamp`, or
+  `janitor.log` if `$CARGO_HOME/janitor` is a symlink), Rust's standard library
+  does not expose `openat`/`unlinkat` with `O_NOFOLLOW`, so a narrow TOCTOU
+  race remains if a local attacker can concurrently swap directories under
   `$CARGO_HOME/janitor/builds`.
 - **Windows locking**: because Windows file locks are mandatory, whole-unit
   deletion on Windows deletes all non-lock files while holding the lock, then
@@ -163,7 +168,7 @@ scan_depth = 5             # Maximum directory depth to search under each scan_r
 - **Complex TOML in `config.toml`**: `init` refuses to auto-edit `config.toml` if
   it detects multi-line strings (`"""`/`'''`), top-level `build = ...`, quoted
   `["build"]` headers, or quoted `build-dir`/`rustc-wrapper` keys, and instead
-  prints the lines to add manually.
+  prints manual instructions to add or replace them.
 - Does not clean per-project `./target` directories (final artifacts remain there).
 - Does not share a single build directory across multiple worktrees (blocked in
   stable Cargo by the coarse build lock).
