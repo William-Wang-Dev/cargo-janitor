@@ -108,7 +108,18 @@ Order:
    subdir one level down) or directly in `<unit>/` cannot be locked with a
    non-blocking exclusive `File::try_lock`. Hold the acquired locks while
    deleting that unit, then release.
-4. Orphan: owner known and `<owner>/Cargo.toml` missing → remove whole unit.
+4. Orphan: owner known and `<owner>/Cargo.toml` missing → remove whole unit
+   completely (including tag and lock files).
+
+   **Skeleton rule (all other removals):** removing a unit deletes everything
+   except `CACHEDIR.TAG` and the `.cargo-build-lock` / `.cargo-lock` files, so
+   a cargo process waiting on that lock still locks a file that is on disk and
+   the unit stays visible. A unit whose only regular files are those is a
+   *skeleton*: state `empty`, ~0 bytes, never a size/pressure candidate.
+   A skeleton with no known owner whose newest file is older than
+   `remove_idle` is removed completely (bucket dir too if empty).
+   A unit is also recognised without `CACHEDIR.TAG` when
+   `<unit>/<profile>/.cargo-build-lock` is a regular file.
 5. Idle: `now - last_used > remove_idle` → remove whole unit.
 6. Stale incremental: `now - last_used > incremental_idle` → remove every
    directory named `incremental` at depth 1 below the unit's profile dirs

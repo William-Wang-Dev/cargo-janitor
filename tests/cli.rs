@@ -163,6 +163,31 @@ fn make_unit(env: &Env, id: &str, bytes: usize, age_secs: u64) -> PathBuf {
     dir
 }
 
+/// A removed unit is either gone or a skeleton: only CACHEDIR.TAG and lock files left.
+fn assert_removed(unit: &Path, why: &str) {
+    if !unit.exists() {
+        return;
+    }
+    let mut stack = vec![unit.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let ft = e.file_type().unwrap();
+            let name = e.file_name().to_string_lossy().to_string();
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else {
+                assert!(
+                    name == "CACHEDIR.TAG" || name == ".cargo-build-lock" || name == ".cargo-lock",
+                    "{}: unexpected leftover {:?}",
+                    why,
+                    e.path()
+                );
+            }
+        }
+    }
+}
+
 fn json_number(json: &str, key: &str) -> u64 {
     let pat = format!("\"{}\":", key);
     let i = json
@@ -468,7 +493,7 @@ fn run_applies_age_rules() {
 
     let out = env.ok(&["run"]);
     assert!(out.contains("freed"), "{}", out);
-    assert!(!old.exists(), "8-day-old unit should be removed");
+    assert_removed(&old, "8-day-old unit should be removed");
     assert!(
         stale.join("debug/deps/blob.rlib").exists(),
         "stale unit kept"
@@ -506,8 +531,8 @@ fn run_enforces_size_budget_lru_with_recent_protection() {
     let u2 = make_unit(&env, "a2/middle0000000a", 3 * MIB, 2 * HOUR);
     let u3 = make_unit(&env, "a3/newest0000000a", 3 * MIB, 600);
     env.ok(&["run"]);
-    assert!(!u1.exists(), "oldest should go first");
-    assert!(!u2.exists(), "still over budget, middle should go");
+    assert_removed(&u1, "oldest should go first");
+    assert_removed(&u2, "still over budget, middle should go");
     assert!(u3.exists(), "recently used unit is protected by size rule");
 }
 
@@ -521,7 +546,7 @@ fn run_budget_stops_once_under_limit() {
     let u2 = make_unit(&env, "a2/middle0000000a", 3 * MIB, 2 * HOUR);
     let u3 = make_unit(&env, "a3/newest0000000a", 3 * MIB, 600);
     env.ok(&["run"]);
-    assert!(!u1.exists());
+    assert_removed(&u1, "oldest should go");
     assert!(u2.exists(), "6 MiB fits in 7 MiB, middle must stay");
     assert!(u3.exists());
 }
@@ -551,8 +576,16 @@ fn busy_unit_is_never_touched() {
     );
 
     drop(lock);
-    env.ok(&["run"]);
-    assert!(!unit.exists(), "unit should go once the lock is released");
+    // Another test may briefly hold a forked copy of our lock fd (fork before
+    // exec), so retry a few times.
+    for _ in 0..10 {
+        env.ok(&["run"]);
+        if !unit.join("debug/deps/blob.rlib").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_removed(&unit, "unit should go once the lock is released");
 }
 
 #[test]
@@ -570,8 +603,8 @@ fn disk_pressure_removes_lru_units_except_busy() {
         .unwrap();
     lock.lock().unwrap();
     env.ok(&["run"]);
-    assert!(!a.exists());
-    assert!(!b.exists());
+    assert_removed(&a, "pressure a");
+    assert_removed(&b, "pressure b");
     assert!(c.join("debug/deps/blob.rlib").exists());
     drop(lock);
 }
@@ -676,4 +709,43 @@ fn service_install_and_uninstall_systemd_files() {
 
     env.ok(&["service", "uninstall", "--no-enable"]);
     assert!(!svc.exists() && !tmr.exists());
+}
+
+#[test]
+fn unowned_skeletons_are_removed_after_remove_idle() {
+    let env = Env::new("skeleton");
+    env.janitor_toml("");
+    let t_old = ago(8 * DAY);
+    let old = env.builds().join("s1").join("oldskel00000000s");
+    write_file(&old.join("CACHEDIR.TAG"), 43, t_old);
+    write_file(&old.join("debug").join(".cargo-build-lock"), 0, t_old);
+    let fresh = env.builds().join("s2").join("newskel00000000s");
+    write_file(&fresh.join("CACHEDIR.TAG"), 43, ago(60));
+    write_file(&fresh.join("debug").join(".cargo-build-lock"), 0, ago(60));
+
+    let json = env.ok(&["status", "--json"]);
+    assert!(json.contains("\"empty\""), "{}", json);
+    env.ok(&["run"]);
+    assert!(
+        !old.exists(),
+        "old unowned skeleton should be removed fully"
+    );
+    assert!(
+        fresh.join("CACHEDIR.TAG").exists(),
+        "fresh skeleton must stay"
+    );
+}
+
+#[test]
+fn removed_unit_keeps_skeleton_so_waiting_cargo_stays_visible() {
+    let env = Env::new("keepskel");
+    env.janitor_toml("");
+    let unit = make_unit(&env, "k1/keepskel000000k", MIB, 8 * DAY);
+    env.ok(&["run"]);
+    assert_removed(&unit, "idle unit");
+    assert!(unit.join("CACHEDIR.TAG").exists(), "skeleton tag must stay");
+    assert!(
+        unit.join("debug/.cargo-build-lock").exists(),
+        "skeleton lock must stay"
+    );
 }
