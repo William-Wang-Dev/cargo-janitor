@@ -27,7 +27,10 @@ struct Env {
 impl Env {
     fn new(name: &str) -> Env {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!(
             "cj-test-{}-{}-{}-{}",
             name,
@@ -145,7 +148,10 @@ fn make_unit_at(dir: &Path, bytes: usize, age_secs: u64) {
     write_file(&dir.join("debug").join(".cargo-build-lock"), 0, t);
     write_file(&dir.join("debug").join("deps").join("blob.rlib"), bytes, t);
     write_file(
-        &dir.join("debug").join("incremental").join("demo-x").join("obj.o"),
+        &dir.join("debug")
+            .join("incremental")
+            .join("demo-x")
+            .join("obj.o"),
         1024,
         t,
     );
@@ -159,18 +165,26 @@ fn make_unit(env: &Env, id: &str, bytes: usize, age_secs: u64) -> PathBuf {
 
 fn json_number(json: &str, key: &str) -> u64 {
     let pat = format!("\"{}\":", key);
-    let i = json.find(&pat).unwrap_or_else(|| panic!("no {} in {}", key, json)) + pat.len();
+    let i = json
+        .find(&pat)
+        .unwrap_or_else(|| panic!("no {} in {}", key, json))
+        + pat.len();
     let digits: String = json[i..]
         .trim_start()
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
-    digits.parse().unwrap_or_else(|_| panic!("bad number for {} in {}", key, json))
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("bad number for {} in {}", key, json))
 }
 
 fn json_string(json: &str, key: &str) -> String {
     let pat = format!("\"{}\":", key);
-    let i = json.find(&pat).unwrap_or_else(|| panic!("no {} in {}", key, json)) + pat.len();
+    let i = json
+        .find(&pat)
+        .unwrap_or_else(|| panic!("no {} in {}", key, json))
+        + pat.len();
     let rest = json[i..].trim_start();
     assert!(rest.starts_with('"'), "{} is not a string", key);
     let mut out = String::new();
@@ -201,7 +215,13 @@ fn make_workspace(dir: &Path) {
 
 fn cargo_build_directory(env: &Env, ws: &Path) -> PathBuf {
     let out = Command::new(env!("CARGO"))
-        .args(["metadata", "--no-deps", "--format-version", "1", "--offline"])
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
         .current_dir(ws)
         .env("HOME", &env.home)
         .env("CARGO_HOME", &env.cargo_home)
@@ -215,7 +235,10 @@ fn cargo_build_directory(env: &Env, ws: &Path) -> PathBuf {
         "cargo metadata failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    PathBuf::from(json_string(&String::from_utf8_lossy(&out.stdout), "build_directory"))
+    PathBuf::from(json_string(
+        &String::from_utf8_lossy(&out.stdout),
+        "build_directory",
+    ))
 }
 
 // ---------------------------------------------------------------- basics
@@ -273,12 +296,16 @@ fn init_fresh_creates_configs() {
 #[test]
 fn init_preserves_existing_config_and_is_idempotent() {
     let env = Env::new("init-keep");
-    let original = "# my comment\n[alias]\nb = \"build\"\n\n[build]\njobs = 4\n\n[net]\nretry = 3\n";
+    let original =
+        "# my comment\n[alias]\nb = \"build\"\n\n[build]\njobs = 4\n\n[net]\nretry = 3\n";
     fs::write(env.cargo_config(), original).unwrap();
     env.ok(&["init", "--no-sccache"]);
     let cfg = fs::read_to_string(env.cargo_config()).unwrap();
     let ours = format!("build-dir = \"{}\"", OUR_BUILD_DIR);
-    let pos = |s: &str| cfg.find(s).unwrap_or_else(|| panic!("missing {:?} in\n{}", s, cfg));
+    let pos = |s: &str| {
+        cfg.find(s)
+            .unwrap_or_else(|| panic!("missing {:?} in\n{}", s, cfg))
+    };
     assert!(pos("# my comment") < pos("[alias]"));
     assert!(pos("[alias]") < pos("b = \"build\""));
     assert!(pos("[build]") < pos(&ours), "{}", cfg);
@@ -342,7 +369,11 @@ fn init_dry_run_writes_nothing() {
 #[test]
 fn init_keeps_foreign_build_dir_unless_forced() {
     let env = Env::new("init-foreign");
-    fs::write(env.cargo_config(), "[build]\nbuild-dir = \"/somewhere/else\"\n").unwrap();
+    fs::write(
+        env.cargo_config(),
+        "[build]\nbuild-dir = \"/somewhere/else\"\n",
+    )
+    .unwrap();
     let out = env.ok(&["init", "--no-sccache"]);
     assert!(out.contains("build-dir"), "expected a warning: {}", out);
     let cfg = fs::read_to_string(env.cargo_config()).unwrap();
@@ -410,7 +441,11 @@ fn status_reports_units_and_deletes_nothing() {
     let total = json_number(&json, "total_bytes");
     assert!(total >= (4 * MIB) as u64, "total {} too small", total);
     assert!(total < (5 * MIB) as u64, "total {} too big", total);
-    assert!(json.contains("\"idle\""), "2-day-old unit should be idle: {}", json);
+    assert!(
+        json.contains("\"idle\""),
+        "2-day-old unit should be idle: {}",
+        json
+    );
 
     let text = env.ok(&["status"]);
     let i_big = text.find("bb/bbbb000000000b").expect("big unit missing");
@@ -434,7 +469,10 @@ fn run_applies_age_rules() {
     let out = env.ok(&["run"]);
     assert!(out.contains("freed"), "{}", out);
     assert!(!old.exists(), "8-day-old unit should be removed");
-    assert!(stale.join("debug/deps/blob.rlib").exists(), "stale unit kept");
+    assert!(
+        stale.join("debug/deps/blob.rlib").exists(),
+        "stale unit kept"
+    );
     assert!(
         !stale.join("debug/incremental").exists(),
         "stale incremental should be stripped"
@@ -503,8 +541,14 @@ fn busy_unit_is_never_touched() {
     let json = env.ok(&["status", "--json"]);
     assert!(json.contains("\"busy\""), "{}", json);
     env.ok(&["run"]);
-    assert!(unit.join("debug/deps/blob.rlib").exists(), "busy unit deleted");
-    assert!(unit.join("debug/incremental").exists(), "busy unit stripped");
+    assert!(
+        unit.join("debug/deps/blob.rlib").exists(),
+        "busy unit deleted"
+    );
+    assert!(
+        unit.join("debug/incremental").exists(),
+        "busy unit stripped"
+    );
 
     drop(lock);
     env.ok(&["run"]);
@@ -541,7 +585,10 @@ fn orphan_unit_of_deleted_workspace_is_removed() {
     make_workspace(&ws);
     fs::write(
         env.cargo_home.join("janitor.toml"),
-        format!("scan_roots = [{:?}]\nscan_depth = 3\n", ws_root.to_string_lossy()),
+        format!(
+            "scan_roots = [{:?}]\nscan_depth = 3\n",
+            ws_root.to_string_lossy()
+        ),
     )
     .unwrap();
     let bd = cargo_build_directory(&env, &ws);
@@ -577,12 +624,22 @@ fn never_touches_non_units_or_symlink_targets() {
     #[cfg(unix)]
     {
         fs::create_dir_all(env.builds().join("yy")).unwrap();
-        std::os::unix::fs::symlink(&outside, env.builds().join("yy").join("linkunit0000000")).unwrap();
+        std::os::unix::fs::symlink(&outside, env.builds().join("yy").join("linkunit0000000"))
+            .unwrap();
     }
     env.ok(&["run"]);
-    assert!(junk.join("file.bin").exists(), "dir without CACHEDIR.TAG deleted");
-    assert!(outside.join("debug/deps/blob.rlib").exists(), "symlink target deleted");
-    assert!(outside.join("debug/incremental").exists(), "symlink target stripped");
+    assert!(
+        junk.join("file.bin").exists(),
+        "dir without CACHEDIR.TAG deleted"
+    );
+    assert!(
+        outside.join("debug/deps/blob.rlib").exists(),
+        "symlink target deleted"
+    );
+    assert!(
+        outside.join("debug/incremental").exists(),
+        "symlink target stripped"
+    );
 }
 
 // ---------------------------------------------------------------- service
@@ -603,10 +660,17 @@ fn service_install_and_uninstall_systemd_files() {
     let s = fs::read_to_string(&svc).unwrap();
     let t = fs::read_to_string(&tmr).unwrap();
     assert!(s.contains("Type=oneshot"), "{}", s);
-    let exec = s.lines().find(|l| l.starts_with("ExecStart=")).expect("ExecStart");
+    let exec = s
+        .lines()
+        .find(|l| l.starts_with("ExecStart="))
+        .expect("ExecStart");
     assert!(exec.ends_with(" run"), "{}", exec);
     assert!(exec.contains("cargo-janitor"), "{}", exec);
-    assert!(s.contains(&*env.cargo_home.to_string_lossy()), "CARGO_HOME not passed: {}", s);
+    assert!(
+        s.contains(&*env.cargo_home.to_string_lossy()),
+        "CARGO_HOME not passed: {}",
+        s
+    );
     assert!(t.contains("OnUnitActiveSec=15min"), "{}", t);
     assert!(t.contains("WantedBy=timers.target"), "{}", t);
 
