@@ -1,0 +1,17 @@
+[package]
+name = "cargo-janitor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Watch and limit the disk space used by Rust build output, with stock cargo"
+license = "MIT"
+readme = "README.md"
+keywords = ["cargo", "disk", "cache", "cleanup", "build-dir"]
+categories = ["development-tools::cargo-plugins", "command-line-utilities"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
