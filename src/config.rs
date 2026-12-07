@@ -161,13 +161,27 @@ struct CargoConfigInfo {
     has_rustc_wrapper: bool,
 }
 
+struct UnsupportedToml {
+    reason: &'static str,
+    has_quoted_build_dir: bool,
+    has_rustc_wrapper: bool,
+}
+
 /// Detect TOML constructs that our line-based editor cannot safely modify without risking breakage.
-fn detect_unsupported_toml(content: &str) -> Option<&'static str> {
+fn detect_unsupported_toml(content: &str) -> Option<UnsupportedToml> {
     if content.contains("\"\"\"") || content.contains("'''") {
-        return Some("multi-line string (\"\"\" or ''')");
+        return Some(UnsupportedToml {
+            reason: "multi-line string (\"\"\" or ''')",
+            has_quoted_build_dir: false,
+            has_rustc_wrapper: false,
+        });
     }
 
     let mut section = String::new();
+    let mut reason: Option<&'static str> = None;
+    let mut has_quoted_build_dir = false;
+    let mut has_rustc_wrapper = false;
+
     for raw_line in content.lines() {
         let stripped = strip_toml_comment(raw_line).trim();
         if stripped.is_empty() {
@@ -175,7 +189,7 @@ fn detect_unsupported_toml(content: &str) -> Option<&'static str> {
         }
         if let Some(table) = parse_table_header(stripped) {
             if table == "\"build\"" || table == "'build'" {
-                return Some("quoted [build] table header");
+                reason.get_or_insert("quoted [build] table header");
             }
             section = table;
             continue;
@@ -185,17 +199,34 @@ fn detect_unsupported_toml(content: &str) -> Option<&'static str> {
         };
         let key = raw_key.trim();
         if section.is_empty() && matches!(key, "build" | "\"build\"" | "'build'") {
-            return Some("top-level `build =` key");
+            reason.get_or_insert("top-level `build =` key");
         }
         if key.contains("\"build-dir\"")
             || key.contains("'build-dir'")
-            || key.contains("\"rustc-wrapper\"")
-            || key.contains("'rustc-wrapper'")
+            || (section.is_empty()
+                && (key.starts_with("\"build\".") || key.starts_with("'build'."))
+                && key.ends_with("build-dir"))
         {
-            return Some("quoted build-dir or rustc-wrapper key");
+            has_quoted_build_dir = true;
+            reason.get_or_insert("quoted build-dir key");
+        }
+        if key.contains("\"rustc-wrapper\"")
+            || key.contains("'rustc-wrapper'")
+            || (section == "build" && key == "rustc-wrapper")
+            || (section.is_empty() && key == "build.rustc-wrapper")
+        {
+            has_rustc_wrapper = true;
+            if key.contains("\"rustc-wrapper\"") || key.contains("'rustc-wrapper'") {
+                reason.get_or_insert("quoted rustc-wrapper key");
+            }
         }
     }
-    None
+
+    reason.map(|reason| UnsupportedToml {
+        reason,
+        has_quoted_build_dir,
+        has_rustc_wrapper,
+    })
 }
 
 fn inspect_cargo_config(content: &str) -> CargoConfigInfo {
@@ -275,12 +306,23 @@ pub struct EditResult {
 pub fn edit_cargo_config(existing: Option<&str>, add_sccache: bool, force: bool) -> EditResult {
     let original = existing.unwrap_or("");
 
-    if let Some(reason) = detect_unsupported_toml(original) {
-        let mut msg = format!(
-            "warning: cannot safely auto-edit config.toml ({reason}); add these lines manually:\n  [build]\n  build-dir = \"{OUR_BUILD_DIR}\""
-        );
-        if add_sccache {
-            msg.push_str("\n  rustc-wrapper = \"sccache\"");
+    if let Some(unsupported) = detect_unsupported_toml(original) {
+        let reason = unsupported.reason;
+        let mut msg = if unsupported.has_quoted_build_dir {
+            format!(
+                "warning: cannot safely auto-edit config.toml ({reason}); replace the existing build-dir key in [build] with:\n  build-dir = \"{OUR_BUILD_DIR}\""
+            )
+        } else {
+            format!(
+                "warning: cannot safely auto-edit config.toml ({reason}); add these lines manually:\n  [build]\n  build-dir = \"{OUR_BUILD_DIR}\""
+            )
+        };
+        if add_sccache && !unsupported.has_rustc_wrapper {
+            if unsupported.has_quoted_build_dir {
+                msg.push_str("\nand add in [build]:\n  rustc-wrapper = \"sccache\"");
+            } else {
+                msg.push_str("\n  rustc-wrapper = \"sccache\"");
+            }
         }
         return EditResult {
             new_content: original.to_string(),
@@ -810,6 +852,30 @@ mod tests {
                 warn.contains(OUR_BUILD_DIR),
                 "warning missing build-dir line: {warn}"
             );
+        }
+    }
+
+    #[test]
+    fn edit_refuses_quoted_build_dir_with_replace_instruction() {
+        for orig in [
+            "[build]\n\"build-dir\" = \"/x\"\n",
+            "[build]\n'build-dir' = '/x'\n",
+            "build.\"build-dir\" = \"/x\"\n",
+            "\"build\".build-dir = \"/x\"\n",
+            "[build]\n\"rustc-wrapper\" = \"sccache\"\n\"build-dir\" = \"/x\"\n",
+        ] {
+            let res = edit_cargo_config(Some(orig), false, false);
+            assert!(res.refused, "should refuse:\n{orig}");
+            let warn = res.warning.as_deref().unwrap();
+            assert!(
+                warn.to_ascii_lowercase().contains("replace"),
+                "expected replace instruction for:\n{orig}\ngot:\n{warn}"
+            );
+            assert!(
+                !warn.contains("add these lines manually"),
+                "must not say add these lines manually for:\n{orig}\ngot:\n{warn}"
+            );
+            assert!(warn.contains(OUR_BUILD_DIR));
         }
     }
 

@@ -672,23 +672,60 @@ fn verify_target_inside_builds_root(builds_root: &Path, target: &Path) -> Result
     Ok(canon_target)
 }
 
+/// Return false (and warn on stderr) if `path` or its immediate parent directory is a symlink.
+pub fn check_safe_janitor_file_write(path: &Path) -> bool {
+    if let Some(parent) = path.parent()
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        eprintln!(
+            "cargo-janitor: warning: {} is a symlink; skipping write to {}",
+            parent.display(),
+            path.display()
+        );
+        return false;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        eprintln!(
+            "cargo-janitor: warning: {} is a symlink; skipping write",
+            path.display()
+        );
+        return false;
+    }
+    true
+}
+
 /// Recursively remove `target`, refusing to leave `builds_root` or follow symlinks.
-pub fn safe_remove_dir_all(builds_root: &Path, target: &Path) -> Result<(), Error> {
+/// Adds the byte size of each deleted regular file to `freed`.
+pub fn safe_remove_dir_all(
+    builds_root: &Path,
+    target: &Path,
+    freed: &mut u64,
+) -> Result<(), Error> {
     let canon_target = verify_target_inside_builds_root(builds_root, target)?;
-    remove_tree_no_symlinks(&canon_target)
+    remove_tree_no_symlinks(&canon_target, freed)
 }
 
 /// Remove all files/dirs inside a build unit EXCEPT `CACHEDIR.TAG` and lock files
 /// (`.cargo-build-lock` / `.cargo-lock` at unit root or depth-1 profile subdirs).
 /// Profile subdirs that hold a preserved lock file are kept; empty non-lock subdirs are removed.
-pub fn safe_clean_unit_keep_skeleton(builds_root: &Path, unit_dir: &Path) -> Result<(), Error> {
+/// Adds the byte size of each deleted regular file to `freed`.
+pub fn safe_clean_unit_keep_skeleton(
+    builds_root: &Path,
+    unit_dir: &Path,
+    freed: &mut u64,
+) -> Result<(), Error> {
     let canon_unit = verify_target_inside_builds_root(builds_root, unit_dir)?;
-    clean_unit_phase1(&canon_unit)
+    clean_unit_phase1(&canon_unit, freed)
 }
 
 /// Delete the remaining skeleton (lock files, profile dirs, `CACHEDIR.TAG` LAST, and `unit_dir`).
 /// Caller must run `safe_clean_unit_keep_skeleton` first so tag & lock files are deleted last.
-pub fn safe_finish_remove_unit_skeleton(builds_root: &Path, unit_dir: &Path) -> Result<(), Error> {
+/// Adds the byte size of each deleted regular file to `freed`.
+pub fn safe_finish_remove_unit_skeleton(
+    builds_root: &Path,
+    unit_dir: &Path,
+    freed: &mut u64,
+) -> Result<(), Error> {
     let canon_unit = verify_target_inside_builds_root(builds_root, unit_dir)?;
 
     let entries = read_dir_resilient(&canon_unit)?;
@@ -724,15 +761,15 @@ pub fn safe_finish_remove_unit_skeleton(builds_root: &Path, unit_dir: &Path) -> 
         if meta.file_type().is_symlink() {
             remove_symlink_resilient(&path)?;
         } else if meta.is_dir() {
-            remove_tree_no_symlinks(&path)?;
+            remove_tree_no_symlinks(&path, freed)?;
         } else {
-            remove_file_resilient(&path)?;
+            remove_file_resilient(&path, freed)?;
         }
     }
 
     // Delete CACHEDIR.TAG LAST so any earlier error leaves the unit visible.
     if let Some(tag) = tag_path {
-        remove_file_resilient(&tag)?;
+        remove_file_resilient(&tag, freed)?;
     }
 
     remove_dir_resilient(&canon_unit)
@@ -764,7 +801,7 @@ fn is_lock_file_name(name: &std::ffi::OsStr) -> bool {
     name == ".cargo-build-lock" || name == ".cargo-lock"
 }
 
-fn clean_unit_phase1(unit_dir: &Path) -> Result<(), Error> {
+fn clean_unit_phase1(unit_dir: &Path, freed: &mut u64) -> Result<(), Error> {
     let Some(entries) = read_dir_resilient(unit_dir)? else {
         return Ok(());
     };
@@ -782,17 +819,17 @@ fn clean_unit_phase1(unit_dir: &Path) -> Result<(), Error> {
             if name == "CACHEDIR.TAG" || is_lock_file_name(&name) {
                 continue;
             }
-            remove_file_resilient(&path)?;
+            remove_file_resilient(&path, freed)?;
         } else if ft.is_dir() {
-            clean_profile_dir_keep_locks(&path)?;
+            clean_profile_dir_keep_locks(&path, freed)?;
         } else {
-            remove_file_resilient(&path)?;
+            remove_file_resilient(&path, freed)?;
         }
     }
     Ok(())
 }
 
-fn clean_profile_dir_keep_locks(profile_dir: &Path) -> Result<(), Error> {
+fn clean_profile_dir_keep_locks(profile_dir: &Path, freed: &mut u64) -> Result<(), Error> {
     let Some(entries) = read_dir_resilient(profile_dir)? else {
         return Ok(());
     };
@@ -813,11 +850,11 @@ fn clean_profile_dir_keep_locks(profile_dir: &Path) -> Result<(), Error> {
                 kept_lock = true;
                 continue;
             }
-            remove_file_resilient(&path)?;
+            remove_file_resilient(&path, freed)?;
         } else if ft.is_dir() {
-            remove_tree_no_symlinks(&path)?;
+            remove_tree_no_symlinks(&path, freed)?;
         } else {
-            remove_file_resilient(&path)?;
+            remove_file_resilient(&path, freed)?;
         }
     }
     if !kept_lock {
@@ -865,7 +902,7 @@ fn read_dir_resilient(dir: &Path) -> Result<Option<fs::ReadDir>, Error> {
     }
 }
 
-fn remove_tree_no_symlinks(dir: &Path) -> Result<(), Error> {
+fn remove_tree_no_symlinks(dir: &Path, freed: &mut u64) -> Result<(), Error> {
     let Some(entries) = read_dir_resilient(dir)? else {
         return Ok(());
     };
@@ -878,17 +915,24 @@ fn remove_tree_no_symlinks(dir: &Path) -> Result<(), Error> {
         if ft.is_symlink() {
             remove_symlink_resilient(&path)?;
         } else if ft.is_dir() {
-            remove_tree_no_symlinks(&path)?;
+            remove_tree_no_symlinks(&path, freed)?;
         } else {
-            remove_file_resilient(&path)?;
+            remove_file_resilient(&path, freed)?;
         }
     }
     remove_dir_resilient(dir)
 }
 
-fn remove_file_resilient(path: &Path) -> Result<(), Error> {
+fn remove_file_resilient(path: &Path, freed: &mut u64) -> Result<(), Error> {
+    let file_size = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            *freed = freed.saturating_add(file_size);
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             let mut retried = false;
@@ -898,7 +942,10 @@ fn remove_file_resilient(path: &Path) -> Result<(), Error> {
             retried |= try_make_owner_writable(path);
             if retried {
                 match fs::remove_file(path) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        *freed = freed.saturating_add(file_size);
+                        return Ok(());
+                    }
                     Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(e2) => return Err(Error::io(format!("removing {}", path.display()), e2)),
                 }
@@ -1098,7 +1145,9 @@ mod tests {
         fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
 
-        safe_clean_unit_keep_skeleton(&builds, &unit).unwrap();
+        let mut freed = 0u64;
+        safe_clean_unit_keep_skeleton(&builds, &unit, &mut freed).unwrap();
+        assert_eq!(freed, 5);
         assert!(!sub.exists(), "readonly subdir should be deleted");
         assert!(
             unit.join("CACHEDIR.TAG").exists(),
@@ -1109,7 +1158,8 @@ mod tests {
             "lock preserved in phase 1"
         );
 
-        safe_finish_remove_unit_skeleton(&builds, &unit).unwrap();
+        safe_finish_remove_unit_skeleton(&builds, &unit, &mut freed).unwrap();
+        assert_eq!(freed, 5 + 43);
         assert!(!unit.exists(), "unit fully removed in phase 2");
 
         let _ = fs::remove_dir_all(&base);

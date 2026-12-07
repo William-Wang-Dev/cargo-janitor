@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use crate::config::{BuildDirStatus, JanitorConfig, check_cargo_build_dir, sccache_cache_dir};
 use crate::service;
 use crate::util::{
-    Error, Paths, dir_regular_file_size, format_age, format_bytes, format_json_f64,
-    free_disk_percent, json_escape, json_extract_top_level_string, normalize_path, now_unix,
-    path_to_slash_id, system_time_to_unix,
+    Error, Paths, check_safe_janitor_file_write, dir_regular_file_size, format_age, format_bytes,
+    format_json_f64, free_disk_percent, json_escape, json_extract_top_level_string, normalize_path,
+    now_unix, path_to_slash_id, system_time_to_unix,
 };
 
 const INDEX_REFRESH_INTERVAL_SECS: u64 = 3600;
@@ -58,6 +58,9 @@ impl Index {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Error> {
+        if !check_safe_janitor_file_write(path) {
+            return Ok(());
+        }
         if self.entries.is_empty() && !path.exists() {
             return Ok(());
         }
@@ -174,6 +177,9 @@ fn is_index_stamp_fresh(stamp_path: &Path, now: u64) -> bool {
 }
 
 fn write_index_stamp(stamp_path: &Path, now: u64) {
+    if !check_safe_janitor_file_write(stamp_path) {
+        return;
+    }
     let Some(parent) = stamp_path.parent() else {
         return;
     };
@@ -876,6 +882,41 @@ mod tests {
         assert_eq!(index.entries.len(), 2);
         assert!(index.entries.iter().any(|e| e.build_dir == live_bd));
         assert!(index.entries.iter().any(|e| e.workspace_root == live_ws));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_janitor_dir_skips_index_and_stamp_writes() {
+        let base = env::temp_dir().join(format!(
+            "cj-ut-symidx-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let cargo_home = base.join(".cargo");
+        let target = base.join("outside_target");
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let janitor_dir = cargo_home.join("janitor");
+        std::os::unix::fs::symlink(&target, &janitor_dir).unwrap();
+
+        let index_path = janitor_dir.join("index.tsv");
+        let stamp_path = janitor_dir.join("index.stamp");
+
+        let mut index = Index::default();
+        index.upsert(base.join("bd"), base.join("ws"), 12345);
+        index.save(&index_path).unwrap();
+        write_index_stamp(&stamp_path, 12345);
+
+        assert!(
+            !target.join("index.tsv").exists(),
+            "must not write index.tsv through symlinked janitor dir"
+        );
+        assert!(
+            !target.join("index.stamp").exists(),
+            "must not write index.stamp through symlinked janitor dir"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
